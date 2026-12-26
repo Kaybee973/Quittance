@@ -1,23 +1,14 @@
 #!/usr/bin/env python3
-import datetime
+"""Fails on any high or critical production advisory that is not allowlisted."""
 import json
 import subprocess
 import sys
 from pathlib import Path
 
-allow = {}
-for raw in Path("security-advisory-allowlist.txt").read_text().splitlines():
-    raw = raw.strip()
-    if not raw or raw.startswith("#"):
-        continue
-    advisory, expiry, *_ = [item.strip() for item in raw.split(",", 2)]
-    allow[advisory] = datetime.date.fromisoformat(expiry)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from advisory_allowlist import load_allowlist  # noqa: E402
 
-today = datetime.date.today()
-for advisory, expiry in allow.items():
-    if expiry < today:
-        print(f"Expired advisory allowlist entry: {advisory}")
-        sys.exit(1)
+allow = load_allowlist()
 
 failed = False
 for directory in ("backend", "frontend"):
@@ -37,18 +28,26 @@ for directory in ("backend", "frontend"):
         print(f"{directory}: npm audit produced no usable report (exit {proc.returncode}): {detail or 'empty or invalid output'}")
         failed = True
         continue
-    for name, finding in audit.get("vulnerabilities", {}).items():
+    findings = audit["vulnerabilities"]
+    for name, finding in findings.items():
         if finding.get("severity") not in ("high", "critical"):
             continue
         advisories = []
+        sourced = False
         for via in finding.get("via", []):
             if isinstance(via, dict):
-                url = via.get("url", "")
-                advisories.append(url.rsplit("/", 1)[-1])
-        if not advisories:
+                # Each advisory carries its own severity; a moderate advisory
+                # on a package that also has a high one needs no entry.
+                if via.get("severity") in ("high", "critical"):
+                    advisories.append(via.get("url", "").rsplit("/", 1)[-1] or name)
+            elif via in findings:
+                # Inherited from a dependency that is reported, and checked,
+                # under its own name.
+                sourced = True
+        if not advisories and not sourced:
             advisories = [name]
-        if all(advisory in allow for advisory in advisories):
-            continue
-        print(f"{directory}: unaccepted high/critical finding in {name}: {', '.join(advisories)}")
-        failed = True
+        missing = [advisory for advisory in advisories if advisory not in allow]
+        if missing:
+            print(f"{directory}: unaccepted high/critical finding in {name}: {', '.join(missing)}")
+            failed = True
 raise SystemExit(1 if failed else 0)
