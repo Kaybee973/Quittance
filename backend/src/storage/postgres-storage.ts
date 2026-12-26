@@ -49,6 +49,7 @@ export class PostgresStorage {
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS claimable_reclaim_at TIMESTAMPTZ;
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS claimable_reclaimed_at TIMESTAMPTZ;
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS anchoring_tx_hash VARCHAR(64);
+        ALTER TABLE invoices ADD COLUMN IF NOT EXISTS batch_anchor JSONB;
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS settlement VARCHAR(16) NOT NULL DEFAULT 'classic';
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS escrow_contract_id TEXT;
         ALTER TABLE invoices ADD COLUMN IF NOT EXISTS token_contract_address TEXT;
@@ -365,7 +366,8 @@ export class PostgresStorage {
       payer_public_key: 'payerPublicKey', ledger: 'ledger', created_at: 'createdAt', paid_at: 'paidAt',
       refund_tx_hash: 'refundTxHash', refunded_at: 'refundedAt', refund_ledger: 'refundLedger',
       expires_at: 'expiresAt', original_expires_at: 'originalExpiresAt', expiry_extended: 'expiryExtended',
-      anchoring_tx_hash: 'anchoringTxHash', payments: 'payments', received_amount: 'receivedAmount',
+      anchoring_tx_hash: 'anchoringTxHash', batch_anchor: 'batchAnchor',
+      payments: 'payments', received_amount: 'receivedAmount',
       settlement: 'settlement', escrow_contract_id: 'escrowContractId', token_contract_address: 'tokenContractAddress',
       escrow_invoice_key: 'escrowInvoiceKey', hold_secs: 'holdSecs', release_after: 'releaseAfter',
       escrow_create_tx_hash: 'escrowCreateTxHash', funding_tx_hash: 'fundingTxHash', release_tx_hash: 'releaseTxHash',
@@ -373,6 +375,7 @@ export class PostgresStorage {
     const columns = [...Object.keys(fields), 'metadata'];
     const rows = invoices.map(invoice => ({
       ...Object.fromEntries(Object.entries(fields).map(([column, field]) => {
+        if (column === 'batch_anchor') return [column, invoice.batchAnchor ?? null];
         const value = invoice[field];
         if (column === 'settlement' && (value === undefined || value === null)) {
           return [column, 'classic'];
@@ -546,6 +549,10 @@ export class PostgresStorage {
     if (updates.anchoringTxHash !== undefined) {
       fields.push(`anchoring_tx_hash = $${paramIndex++}`);
       values.push(updates.anchoringTxHash);
+    }
+    if (updates.batchAnchor !== undefined) {
+      fields.push(`batch_anchor = $${paramIndex++}`);
+      values.push(updates.batchAnchor ? JSON.stringify(updates.batchAnchor) : null);
     }
     if (updates.description !== undefined) {
       fields.push(`description = $${paramIndex++}`);
@@ -1294,6 +1301,7 @@ export class PostgresStorage {
       claimableReclaimAt: row.claimable_reclaim_at ? new Date(row.claimable_reclaim_at) : undefined,
       claimableReclaimedAt: row.claimable_reclaimed_at ? new Date(row.claimable_reclaimed_at) : undefined,
       anchoringTxHash: row.anchoring_tx_hash || undefined,
+      batchAnchor: row.batch_anchor ?? undefined,
       payerPublicKey: row.payer_public_key || undefined,
       ledger: row.ledger === null || row.ledger === undefined ? undefined : Number(row.ledger),
       createdAt: new Date(row.created_at),

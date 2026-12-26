@@ -146,6 +146,68 @@ export class SorobanRpcClient {
     };
   }
 
+  /**
+   * Read the batch record for `(seller, root)` by simulation. A null result
+   * means the contract returned `None`; simulation failures are explicit
+   * errors, as in `getAnchor`.
+   */
+  async getBatchAnchor(
+    contractId: string,
+    seller: string,
+    root: string,
+  ): Promise<{ root: string; leafCount: number } | null> {
+    const transaction = new StellarSdk.TransactionBuilder(
+      new StellarSdk.Account(seller, '0'),
+      { fee: '0', networkPassphrase: NETWORK_PASSPHRASE },
+    )
+      .addOperation(
+        new StellarSdk.Contract(contractId).call(
+          'get_batch',
+          new StellarSdk.Address(seller).toScVal(),
+          StellarSdk.nativeToScVal(Buffer.from(root, 'hex'), { type: 'bytes' }),
+        ),
+      )
+      .setTimeout(30)
+      .build();
+    const result = await this.request('simulateTransaction', { transaction: transaction.toXDR() });
+    if (typeof result.error === 'string') {
+      throw new Error(`Could not read the batch anchor: ${result.error}`);
+    }
+    const simulationResults = result.results;
+    const firstResult =
+      Array.isArray(simulationResults) &&
+      simulationResults[0] &&
+      typeof simulationResults[0] === 'object'
+        ? (simulationResults[0] as Record<string, unknown>)
+        : undefined;
+    const retvalXdr = firstResult?.xdr;
+    if (typeof retvalXdr !== 'string') {
+      throw new Error('Soroban RPC simulation returned no batch anchor value');
+    }
+    const nativeValue: unknown = StellarSdk.scValToNative(
+      StellarSdk.xdr.ScVal.fromXDR(retvalXdr, 'base64'),
+    );
+    if (nativeValue === null || nativeValue === undefined) return null;
+    if (typeof nativeValue !== 'object') {
+      throw new Error('Soroban RPC returned an invalid batch anchor');
+    }
+    const value = nativeValue as Record<string, unknown>;
+    const storedRoot = value.root;
+    const leafCount = Number(value.leaf_count);
+    if (
+      !ArrayBuffer.isView(storedRoot) ||
+      storedRoot.byteLength !== 32 ||
+      !Number.isInteger(leafCount) ||
+      leafCount <= 0
+    ) {
+      throw new Error('Soroban RPC returned an invalid batch anchor');
+    }
+    return {
+      root: Buffer.from(storedRoot.buffer, storedRoot.byteOffset, storedRoot.byteLength).toString('hex'),
+      leafCount,
+    };
+  }
+
   async getEvents(params: {
     startLedger?: number;
     cursor?: string;

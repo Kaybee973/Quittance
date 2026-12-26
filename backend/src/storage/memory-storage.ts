@@ -27,6 +27,15 @@ export type InvoiceStatus =
   | 'CANCELLED'
   | 'UNCOLLECTIBLE';
 
+/** Batch anchor metadata stored on each invoice in the batch. */
+export interface BatchAnchorRecord {
+  root: string;
+  txHash: string;
+  leafIndex: number;
+  leafCount: number;
+  proof: string[];
+}
+
 export interface Invoice {
   id: string;
   settlement?: 'classic' | 'escrow';
@@ -58,6 +67,7 @@ export interface Invoice {
   claimableReclaimAt?: Date;
   claimableReclaimedAt?: Date;
   anchoringTxHash?: string;
+  batchAnchor?: BatchAnchorRecord;
   paymentLedger?: number;
   payerPublicKey?: string;
   ledger?: number;

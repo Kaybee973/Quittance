@@ -13,6 +13,32 @@ export type AnchorDigest = {
   contractId: string | null;
 };
 
+export type BatchAnchorLeaf = {
+  invoiceId: string;
+  digest: string;
+  index: number;
+  proof: string[];
+};
+
+export type BatchAnchorPlan = {
+  seller: string;
+  root: string;
+  leafCount: number;
+  leaves: BatchAnchorLeaf[];
+  contractId: string | null;
+};
+
+export type BatchAnchorProof = {
+  invoiceId: string;
+  digest: string;
+  root: string;
+  txHash: string;
+  leafIndex: number;
+  leafCount: number;
+  proof: string[];
+  contractId: string | null;
+};
+
 export type BatchCreateResult = {
   count: number;
   invoices: Array<{
@@ -637,6 +663,82 @@ export interface GetRootOperation {
       documentation: string;
       smtp: boolean;
     };
+  };
+}
+
+export type AnchorBatchBody = {
+  invoiceIds: string[];
+  txHash: string;
+};
+/** POST /api/anchors/batch: Record a confirmed anchor_batch transaction */
+export type AnchorBatchResponse = {
+  success: true;
+  data: {
+    root: string;
+    leafCount: number;
+    txHash: string;
+    invoices: Invoice[];
+  };
+} | {
+  success: false;
+  code: string;
+  error: string;
+  retryAfterSeconds: number;
+};
+export interface AnchorBatchOperation {
+  method: "post";
+  path: "/api/anchors/batch";
+  body: AnchorBatchBody;
+  responses: {
+    200: {
+      success: true;
+      data: {
+        root: string;
+        leafCount: number;
+        txHash: string;
+        invoices: Invoice[];
+      };
+    };
+    202: {
+      success: false;
+      code: string;
+      error: string;
+      retryAfterSeconds: number;
+    };
+    400: ErrorEnvelope;
+    401: ErrorEnvelope;
+    403: ErrorEnvelope;
+    404: ErrorEnvelope;
+    409: ErrorEnvelope;
+    500: ErrorEnvelope;
+    503: ErrorEnvelope;
+  };
+}
+
+export type PrepareBatchAnchorBody = {
+  invoiceIds: string[];
+};
+/** POST /api/anchors/batch/prepare: Build the Merkle root and proofs for a seller batch */
+export type PrepareBatchAnchorResponse = {
+  success: true;
+  data: BatchAnchorPlan;
+};
+export interface PrepareBatchAnchorOperation {
+  method: "post";
+  path: "/api/anchors/batch/prepare";
+  body: PrepareBatchAnchorBody;
+  responses: {
+    200: {
+      success: true;
+      data: BatchAnchorPlan;
+    };
+    400: ErrorEnvelope;
+    401: ErrorEnvelope;
+    403: ErrorEnvelope;
+    404: ErrorEnvelope;
+    409: ErrorEnvelope;
+    500: ErrorEnvelope;
+    503: ErrorEnvelope;
   };
 }
 
@@ -1275,6 +1377,33 @@ export interface AnchorInvoiceOperation {
       retryAfterSeconds: number;
     };
     400: ErrorEnvelope;
+    401: ErrorEnvelope;
+    403: ErrorEnvelope;
+    404: ErrorEnvelope;
+    409: ErrorEnvelope;
+    500: ErrorEnvelope;
+    503: ErrorEnvelope;
+  };
+}
+
+export type GetAnchorProofParams = {
+  /** Invoice id. */
+  id: string;
+};
+/** GET /api/invoices/{id}/anchor-proof: Merkle inclusion proof for a batch-anchored invoice (owner only) */
+export type GetAnchorProofResponse = {
+  success: true;
+  data: BatchAnchorProof;
+};
+export interface GetAnchorProofOperation {
+  method: "get";
+  path: "/api/invoices/{id}/anchor-proof";
+  params: GetAnchorProofParams;
+  responses: {
+    200: {
+      success: true;
+      data: BatchAnchorProof;
+    };
     401: ErrorEnvelope;
     403: ErrorEnvelope;
     404: ErrorEnvelope;
@@ -2703,6 +2832,8 @@ export interface GetMetricsOperation {
 /** Every operation by operationId. */
 export interface Operations {
   getRoot: GetRootOperation;
+  anchorBatch: AnchorBatchOperation;
+  prepareBatchAnchor: PrepareBatchAnchorOperation;
   getIssuerDomain: GetIssuerDomainOperation;
   getAuthChallenge: GetAuthChallengeOperation;
   logoutAuthSession: LogoutAuthSessionOperation;
@@ -2729,6 +2860,7 @@ export interface Operations {
   getInvoice: GetInvoiceOperation;
   updateInvoice: UpdateInvoiceOperation;
   anchorInvoice: AnchorInvoiceOperation;
+  getAnchorProof: GetAnchorProofOperation;
   prepareAnchor: PrepareAnchorOperation;
   verifyAnchor: VerifyAnchorOperation;
   cancelInvoice: CancelInvoiceOperation;
