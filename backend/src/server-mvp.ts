@@ -89,7 +89,12 @@ import {
   getAnchorContractId,
   RECEIPT_DIGEST_SCHEME,
 } from './utils/canonical-proof';
-import { verifyAnchorTransaction } from './utils/anchor-transaction';
+import { verifyAnchorTransaction, verifyBatchAnchorTransaction } from './utils/anchor-transaction';
+import {
+  getBatchAnchorProof,
+  planBatchAnchor,
+  recordBatchAnchor,
+} from './services/batch-anchor.service';
 import { registerProofPdfRoutes } from './pdf/proof-routes';
 import { createInvoiceBackup } from './utils/invoice-backup';
 import recurringIndexingService, { RecurringIndexingService } from './services/recurring-indexing.service';
@@ -1575,7 +1580,7 @@ registerRoute(app, defs.invoices.prepareAnchor, sellerOnly, ownedInvoice, async 
         error: 'Only a paid invoice can be anchored',
       });
     }
-    if (invoice.anchoringTxHash) {
+    if (invoice.anchoringTxHash || invoice.batchAnchor) {
       return res.status(409).json({
         success: false,
         code: AnchorErrorCode.ALREADY_ANCHORED,
@@ -1761,6 +1766,194 @@ registerRoute(
     }
   },
 );
+
+// Same model as checkAnchorOnChain, for `anchor_batch(seller, root, leaf_count)`:
+// Soroban RPC status, the signed envelope, then the batch record on chain.
+async function checkBatchAnchorOnChain(input: {
+  txHash: string;
+  sellerPublicKey: string;
+  contractId: string;
+  root: string;
+  leafCount: number;
+}): Promise<{ ok: true } | { ok: false; reason: string; pending?: boolean }> {
+  const rpc = new SorobanRpcClient();
+  const transaction = await rpc.getTransaction(input.txHash);
+  if (transaction.status === 'FAILED') return { ok: false, reason: 'TX_FAILED' };
+
+  if (transaction.status === 'SUCCESS') {
+    const check = verifyBatchAnchorTransaction({
+      ...input,
+      status: transaction.status,
+      envelopeXdr: transaction.envelopeXdr,
+    });
+    if (!check.ok) return check;
+  }
+
+  const stored = await rpc.getBatchAnchor(input.contractId, input.sellerPublicKey, input.root);
+  if (
+    stored &&
+    stored.root.toLowerCase() === input.root.toLowerCase() &&
+    stored.leafCount === input.leafCount
+  ) {
+    return { ok: true };
+  }
+  if (transaction.status === 'NOT_FOUND') {
+    return { ok: false, reason: 'TX_NOT_FINAL', pending: true };
+  }
+  return {
+    ok: false,
+    reason:
+      stored === null
+        ? 'ANCHOR_STATE_MISSING'
+        : stored.root.toLowerCase() !== input.root.toLowerCase()
+          ? 'WRONG_ROOT'
+          : 'WRONG_LEAF_COUNT',
+  };
+}
+
+// Merkle batch anchoring: one root for many paid invoices, with an inclusion
+// proof stored per invoice only after the seller's `anchor_batch` transaction
+// is confirmed on chain.
+registerRoute(app, defs.invoices.getAnchorProof, sellerOnly, ownedInvoice, async (req: Request, res: Response) => {
+  try {
+    const proof = await getBatchAnchorProof(req.sellerAccount!, req.params.id);
+    if (!proof) {
+      return res.status(404).json({
+        success: false,
+        code: AnchorErrorCode.NOT_BATCH_ANCHORED,
+        error: 'Invoice is not batch anchored',
+      });
+    }
+    return res.json({
+      success: true,
+      data: {
+        invoiceId: proof.invoice.id,
+        digest: proof.digest,
+        root: proof.batchAnchor.root,
+        txHash: proof.batchAnchor.txHash,
+        leafIndex: proof.batchAnchor.leafIndex,
+        leafCount: proof.batchAnchor.leafCount,
+        proof: proof.batchAnchor.proof,
+        contractId: getAnchorContractId() ?? null,
+      },
+    });
+  } catch (error: any) {
+    logger.error('Get batch anchor proof error', { err: error });
+    return res.status(500).json({ success: false, error: error.message || 'Failed to get anchor proof' });
+  }
+});
+
+function batchErrorStatus(code: AnchorErrorCode): number {
+  if (code === AnchorErrorCode.INVOICE_NOT_FOUND || code === AnchorErrorCode.NOT_BATCH_ANCHORED) return 404;
+  if (code === AnchorErrorCode.ALREADY_ANCHORED) return 409;
+  return 400;
+}
+
+registerRoute(app, defs.invoices.prepareBatchAnchor, sellerOnly, async (req: Request, res: Response) => {
+  try {
+    const plan = await planBatchAnchor(req.sellerAccount!, req.body?.invoiceIds);
+    return res.json({
+      success: true,
+      data: {
+        seller: plan.seller,
+        root: plan.root,
+        leafCount: plan.leafCount,
+        leaves: plan.leaves,
+        contractId: getAnchorContractId() ?? null,
+      },
+    });
+  } catch (error: any) {
+    if (error instanceof AnchorError) {
+      return res.status(batchErrorStatus(error.code)).json({
+        success: false,
+        code: error.code,
+        error: error.message,
+      });
+    }
+    logger.error('Prepare batch anchor error', { err: error });
+    return res.status(500).json({ success: false, error: error.message || 'Failed to prepare batch' });
+  }
+});
+
+registerRoute(app, defs.invoices.anchorBatch, sellerOnly, async (req: Request, res: Response) => {
+  try {
+    const { invoiceIds, txHash } = req.body ?? {};
+    if (typeof txHash !== 'string' || !/^[0-9a-fA-F]{64}$/.test(txHash)) {
+      return res.status(400).json({
+        success: false,
+        code: AnchorErrorCode.INVALID_TX_HASH,
+        error: 'Invalid batch anchoring transaction hash',
+      });
+    }
+    const contractId = getAnchorContractId();
+    if (!contractId) {
+      return res.status(409).json({
+        success: false,
+        code: 'ANCHOR_CONTRACT_NOT_CONFIGURED',
+        error: 'Receipt anchoring contract is not configured',
+      });
+    }
+
+    const plan = await planBatchAnchor(req.sellerAccount!, invoiceIds, txHash);
+
+    let check: Awaited<ReturnType<typeof checkBatchAnchorOnChain>>;
+    try {
+      check = await checkBatchAnchorOnChain({
+        txHash,
+        sellerPublicKey: req.sellerAccount!,
+        contractId,
+        root: plan.root,
+        leafCount: plan.leafCount,
+      });
+    } catch (error) {
+      logger.error('Batch anchor RPC verification failed', { err: error });
+      return res.status(503).json({
+        success: false,
+        code: 'ANCHOR_RPC_UNAVAILABLE',
+        error: 'Could not verify the batch anchor with Soroban RPC',
+      });
+    }
+
+    if (!check.ok) {
+      if (check.pending) {
+        res.setHeader('Retry-After', '5');
+        return res.status(202).json({
+          success: false,
+          code: 'ANCHOR_TX_NOT_FINAL',
+          error: 'Batch anchoring transaction is not final yet; retry verification shortly',
+          retryAfterSeconds: 5,
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        code: check.reason,
+        error: `Batch anchor verification failed: ${check.reason}`,
+        reason: check.reason,
+      });
+    }
+
+    const updated = await recordBatchAnchor(plan, txHash);
+    return res.json({
+      success: true,
+      data: {
+        root: plan.root,
+        leafCount: plan.leafCount,
+        txHash,
+        invoices: updated.map((invoice) => toInvoiceDTO(invoice)),
+      },
+    });
+  } catch (error: any) {
+    if (error instanceof AnchorError) {
+      return res.status(batchErrorStatus(error.code)).json({
+        success: false,
+        code: error.code,
+        error: error.message,
+      });
+    }
+    logger.error('Anchor batch error', { err: error });
+    return res.status(500).json({ success: false, error: error.message || 'Failed to anchor batch' });
+  }
+});
 
 // Recurring subscriptions: seller-scoped list of subscriptions and their
 // indexed charge history (each charge is a paid invoice linked to the sub).

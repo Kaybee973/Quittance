@@ -69,6 +69,13 @@ export interface InvoiceDTO {
     | 'CANCELLED'
     | 'UNCOLLECTIBLE';
   paymentTxHash?: string;
+  batchAnchor?: {
+    root: string;
+    txHash: string;
+    leafIndex: number;
+    leafCount: number;
+    proof: string[];
+  };
   claimableBalanceId?: string;
   claimTxHash?: string;
   claimableReclaimAt?: string;
@@ -218,6 +225,13 @@ export function toInvoiceDTO(
       | 'CANCELLED'
       | 'UNCOLLECTIBLE';
     paymentTxHash?: string;
+    batchAnchor?: {
+      root: string;
+      txHash: string;
+      leafIndex: number;
+      leafCount: number;
+      proof: string[];
+    };
     claimableBalanceId?: string;
     claimTxHash?: string;
     claimableReclaimAt?: Date;
@@ -277,6 +291,7 @@ export function toInvoiceDTO(
     customerName: invoice.customerName,
     status: invoice.status,
     paymentTxHash: invoice.paymentTxHash,
+    batchAnchor: invoice.batchAnchor,
     ...(invoice.claimableBalanceId ? { claimableBalanceId: invoice.claimableBalanceId } : {}),
     ...(invoice.claimTxHash ? { claimTxHash: invoice.claimTxHash } : {}),
     ...(invoice.claimableReclaimAt

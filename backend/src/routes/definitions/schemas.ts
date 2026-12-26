@@ -202,6 +202,37 @@ export const AnchorDigest = z
   })
   .meta({ id: 'AnchorDigest' });
 
+export const BatchAnchorLeaf = z
+  .object({
+    invoiceId: z.string(),
+    digest: z.string(),
+    index: z.number().int().nonnegative(),
+    proof: z.array(z.string()),
+  })
+  .meta({ id: 'BatchAnchorLeaf' });
+
+export const BatchAnchorPlan = z
+  .object({
+    seller: z.string(),
+    root: z.string(),
+    leafCount: z.number().int().positive(),
+    leaves: z.array(BatchAnchorLeaf),
+    contractId: z.string().nullable(),
+  })
+  .meta({ id: 'BatchAnchorPlan' });
+
+export const BatchAnchorProof = z
+  .object({
+    invoiceId: z.string(),
+    digest: z.string(),
+    root: z.string(),
+    txHash: z.string(),
+    leafIndex: z.number().int().nonnegative(),
+    leafCount: z.number().int().positive(),
+    proof: z.array(z.string()),
+    contractId: z.string().nullable(),
+  })
+  .meta({ id: 'BatchAnchorProof' });
 /** Result of the atomic batch create (#1266): created invoices in input order. */
 export const BatchCreateResult = z
   .object({
