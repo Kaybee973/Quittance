@@ -28,11 +28,11 @@ export class PostgresStorage {
           IF EXISTS (
             SELECT 1 FROM pg_constraint
             WHERE conrelid = 'invoices'::regclass AND conname = 'invoices_status_check'
-              AND pg_get_constraintdef(oid) NOT LIKE '%CLAIMABLE%'
+              AND pg_get_constraintdef(oid) NOT LIKE '%PARTIALLY_REFUNDED%'
           ) THEN
             ALTER TABLE invoices DROP CONSTRAINT invoices_status_check;
             ALTER TABLE invoices ADD CONSTRAINT invoices_status_check
-              CHECK (status IN ('PENDING', 'PAID', 'CLAIMABLE', 'REFUNDED', 'EXPIRED', 'CANCELLED', 'UNCOLLECTIBLE'));
+              CHECK (status IN ('PENDING', 'ESCROWED', 'PAID', 'CLAIMABLE', 'PARTIALLY_REFUNDED', 'REFUNDED', 'EXPIRED', 'CANCELLED', 'UNCOLLECTIBLE'));
           END IF;
         END
         $$;
@@ -749,14 +749,14 @@ export class PostgresStorage {
            COALESCE(
              (SELECT payment->>'amount'
               FROM jsonb_array_elements(COALESCE(i.payments, '[]'::jsonb)) payment
-              WHERE payment->>'txHash' = $3
+              WHERE payment->>'txHash' = $3::text
               LIMIT 1),
-             CASE WHEN i.payment_tx_hash = $3 THEN i.amount::text END
+             CASE WHEN i.payment_tx_hash = $3::text THEN i.amount::text END
            ) AS selected_payment_amount,
            COALESCE((
              SELECT SUM(r.amount)
              FROM invoice_refunds r
-             WHERE r.invoice_id = i.id AND r.payment_tx_hash = $3
+             WHERE r.invoice_id = i.id AND r.payment_tx_hash = $3::text
            ), 0) AS payment_refunded_amount
          FROM invoices i
          WHERE i.id = $1 AND i.status IN ('PAID', 'PARTIALLY_REFUNDED')
@@ -764,22 +764,22 @@ export class PostgresStorage {
        ),
        inserted AS (
          INSERT INTO invoice_refunds (tx_hash, invoice_id, payment_tx_hash, amount, ledger, refunded_at)
-         SELECT $2, id, $3, $4::numeric, $5, $6
+         SELECT $2::text, id, $3::text, $4::numeric, $5::bigint, $6::timestamptz
          FROM current_invoice
          WHERE selected_payment_amount IS NOT NULL
            AND $4::numeric > 0
            AND payment_refunded_amount + $4::numeric <= selected_payment_amount::numeric
            AND COALESCE(refunded_amount, 0) + $4::numeric <= amount
-           AND NOT EXISTS (SELECT 1 FROM invoices WHERE payment_tx_hash = $2)
+           AND NOT EXISTS (SELECT 1 FROM invoices WHERE payment_tx_hash = $2::text)
          ON CONFLICT (tx_hash) DO NOTHING
          RETURNING invoice_id, tx_hash
        )
        UPDATE invoices i
        SET refunds = COALESCE(i.refunds, '[]'::jsonb) || jsonb_build_array($7::jsonb),
            refunded_amount = COALESCE(i.refunded_amount, 0) + $4::numeric,
-           refund_tx_hash = $2,
-           refund_ledger = $5,
-           refunded_at = $6,
+           refund_tx_hash = $2::text,
+           refund_ledger = $5::bigint,
+           refunded_at = $6::timestamptz,
            status = CASE WHEN COALESCE(i.refunded_amount, 0) + $4::numeric = i.amount
                          THEN 'REFUNDED' ELSE 'PARTIALLY_REFUNDED' END
        FROM inserted
