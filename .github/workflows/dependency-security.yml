@@ -64,9 +64,10 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
+          # With the graph switched off the endpoint answers 403 Forbidden.
           if gh api "repos/${GITHUB_REPOSITORY}/dependency-graph/compare/${BASE_SHA}...${HEAD_SHA}" >/dev/null 2>api.err; then
             echo "available=true" >> "$GITHUB_OUTPUT"
-          elif grep -qiE 'dependency (graph|review)' api.err; then
+          elif grep -q 'HTTP 403' api.err; then
             echo "::notice title=Dependency review skipped::The dependency graph is not enabled for this repository, so dependency review did not run. Enable it under Settings > Code security to turn this check on."
             echo "available=false" >> "$GITHUB_OUTPUT"
           else
