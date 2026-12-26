@@ -88,7 +88,7 @@ export class InvoiceService {
         const expiresAt = input.expiresAt ? new Date(input.expiresAt) : new Date(Date.now() + (input.expiresInDays || 7) * 86_400_000);
         const muxed = StrKey.isValidMed25519PublicKey(input.sellerPublicKey) ? input.sellerPublicKey : undefined;
         const assetCode = normalizeAssetCode(input.assetCode);
-        return { sellerPublicKey: muxed ? extractBaseAddress(muxed) : input.sellerPublicKey, sellerMuxedAddress: muxed, sellerName: input.sellerName, sellerEmail: input.sellerEmail, amount: input.amount, lineItems: input.lineItems, assetCode, assetIssuer: assetCode === NATIVE_ASSET_CODE ? undefined : input.assetIssuer, sponsorshipEnabled: assetCode !== NATIVE_ASSET_CODE && input.sponsorshipEnabled === true, ...(input.feeSponsorshipEnabled ? { feeSponsorshipEnabled: true } : {}), memo: memos[index], description: input.description, customerName: input.customerName, customerEmail: input.customerEmail, expiresAt, ...(input.payees?.length ? { payees: input.payees } : {}) };
+        return { sellerPublicKey: muxed ? extractBaseAddress(muxed) : input.sellerPublicKey, sellerMuxedAddress: muxed, sellerName: input.sellerName, sellerEmail: input.sellerEmail, amount: input.amount, lineItems: input.lineItems, settlement: input.settlement, assetCode, assetIssuer: assetCode === NATIVE_ASSET_CODE ? undefined : input.assetIssuer, sponsorshipEnabled: assetCode !== NATIVE_ASSET_CODE && input.sponsorshipEnabled === true, ...(input.feeSponsorshipEnabled ? { feeSponsorshipEnabled: true } : {}), memo: memos[index], description: input.description, customerName: input.customerName, customerEmail: input.customerEmail, expiresAt, ...(input.payees?.length ? { payees: input.payees } : {}) };
       });
       const invoices = await storage.createInvoicesBatch(records);
       for (const invoice of invoices) void enqueueWebhookEvent('invoice.created', invoice);
@@ -196,6 +196,11 @@ export class InvoiceService {
       sellerName: input.sellerName,
       sellerEmail: input.sellerEmail,
       amount: input.amount,
+      settlement: input.settlement,
+      escrowContractId: input.escrowContractId,
+      tokenContractAddress: input.tokenContractAddress,
+      escrowInvoiceKey: input.settlement === 'escrow' ? input.escrowInvoiceKey : undefined,
+      holdSecs: input.holdSecs,
       lineItems: input.lineItems,
       assetCode,
       // Native XLM has no issuer; never persist one even if a caller sends it.
@@ -256,6 +261,7 @@ export class InvoiceService {
       sellerPublicKey,
       sellerName: source.sellerName,
       amount: source.amount,
+      settlement: source.settlement ?? 'classic',
       assetCode: source.assetCode,
       assetIssuer: source.assetIssuer,
       description: source.description,
@@ -383,7 +389,7 @@ export class InvoiceService {
   async markAsRefunded(invoiceId: string, refundTxHash: string, ledger?: number, refundedAt?: Date): Promise<any> {
     const storage = await this.storageProvider();
     const invoice = await storage.getInvoiceById(invoiceId);
-    if (!invoice || invoice.status !== 'PAID') {
+    if (!invoice || (invoice.status !== 'PAID' && !(invoice.settlement === 'escrow' && invoice.status === 'ESCROWED'))) {
       throw Object.assign(new Error('Only a paid invoice can be refunded'), { code: 'INVOICE_NOT_PAID', status: 400 });
     }
     const outboxEvents = await prepareWebhookDeliveries('invoice.refunded', {

@@ -77,11 +77,21 @@ import {
   computeCanonicalDigest,
   getAnchorContractId,
 } from './utils/canonical-proof';
-import { verifyAnchorTransaction } from './utils/anchor-transaction';
+import { verifyAnchorTransaction, verifyBatchAnchorTransaction } from './utils/anchor-transaction';
+import { getBatchAnchorProof, planBatchAnchor, recordBatchAnchor } from './services/batch-anchor.service';
 import { registerProofPdfRoutes } from './pdf/proof-routes';
 import { createInvoiceBackup } from './utils/invoice-backup';
 import recurringIndexingService, { RecurringIndexingService } from './services/recurring-indexing.service';
 import { SorobanRpcClient } from './services/soroban-rpc-client';
+import { EscrowIndexingService } from './services/escrow-indexing.service';
+import {
+  configuredEscrowContractId,
+  configuredEscrowTokenContract,
+  escrowInvoiceKeyFor,
+  inspectEscrowCreateTransaction,
+  inspectEscrowTransaction,
+} from './utils/escrow-rpc';
+import { getStorage } from './storage/storage-factory';
 import { isSmtpConfigured } from './utils/smtp';
 import { EmailOutboxError, getEmailOutbox, type EmailTemplate } from './email';
 import { NETWORK_PASSPHRASE, STELLAR_NETWORK } from './config/stellar';
@@ -492,27 +502,36 @@ export function createApp(dependencies: AppDependencies = {}) {
       // address) and limit the accepted assets. Looked up for the session seller.
       const profile = await readSellerProfile(STELLAR_NETWORK, req.sellerAccount!);
       const validatedData = createInvoiceSchema.parse(applySellerProfile(req.body ?? {}, profile));
+      const invoiceInput = validatedData as typeof validatedData & { escrowContractId?: string; tokenContractAddress?: string };
+      if (validatedData.settlement === 'escrow') {
+        const contractId = configuredEscrowContractId();
+        const tokenContractAddress = configuredEscrowTokenContract(validatedData.assetCode);
+        if (!tokenContractAddress) return res.status(400).json({ success: false, code: 'ESCROW_ASSET_NOT_SUPPORTED', error: 'No escrow token contract is configured for this asset' });
+        if (!contractId) return res.status(503).json({ success: false, code: 'ESCROW_NOT_CONFIGURED', error: 'ESCROW_CONTRACT_ID is not configured' });
+        invoiceInput.escrowContractId = contractId;
+        invoiceInput.tokenContractAddress = tokenContractAddress;
+      }
 
       let invoice: any;
       let replayed = false;
       if (parsedKey.key) {
         const fingerprint = buildIdempotencyFingerprint({
-          amount: validatedData.amount,
-          assetCode: validatedData.assetCode,
-          assetIssuer: validatedData.assetIssuer,
-          payees: validatedData.payees,
-          feeSponsorshipEnabled: validatedData.feeSponsorshipEnabled,
+          amount: invoiceInput.amount,
+          assetCode: invoiceInput.assetCode,
+          assetIssuer: invoiceInput.assetIssuer,
+          payees: invoiceInput.payees,
+          feeSponsorshipEnabled: invoiceInput.feeSponsorshipEnabled,
         });
         ({ invoice, replayed } = await createOnce(
           validatedData.sellerPublicKey,
           parsedKey.key,
           (invoiceId) => invoiceService.getInvoiceById(invoiceId),
-          () => invoiceService.createInvoice(validatedData),
+          () => invoiceService.createInvoice(invoiceInput),
           undefined,
           fingerprint,
         ));
       } else {
-        invoice = await invoiceService.createInvoice(validatedData);
+        invoice = await invoiceService.createInvoice(invoiceInput);
       }
 
       if (replayed) {
@@ -578,6 +597,7 @@ export function createApp(dependencies: AppDependencies = {}) {
         }
         const parsed = createInvoiceSchema.safeParse(withProfile);
         if (!parsed.success) for (const issue of parsed.error.issues) (fields[String(issue.path[0] ?? '_row')] ??= []).push(issue.message);
+        if (parsed.success && parsed.data.settlement === 'escrow') fields.settlement = ['Escrow invoices cannot be created in a batch.'];
         if (Object.keys(fields).length) rowErrors.push({ index, fields });
         else if (parsed.success) validated.push(parsed.data);
       });
@@ -1278,7 +1298,7 @@ export function createApp(dependencies: AppDependencies = {}) {
           error: 'Only a paid invoice can be anchored',
         });
       }
-      if (invoice.anchoringTxHash) {
+      if (invoice.anchoringTxHash || invoice.batchAnchor) {
         return res.status(409).json({
           success: false,
           code: AnchorErrorCode.ALREADY_ANCHORED,
@@ -1420,6 +1440,108 @@ export function createApp(dependencies: AppDependencies = {}) {
     } catch (error) {
       logger.error('Recorded anchor verification failed', { err: error, invoiceId: invoice.id });
       return res.status(503).json({ success: false, code: 'ANCHOR_RPC_UNAVAILABLE', error: 'Could not verify the anchor with Soroban RPC' });
+    }
+  });
+
+  async function checkBatchAnchorOnChain(input: {
+    txHash: string;
+    sellerPublicKey: string;
+    contractId: string;
+    root: string;
+    leafCount: number;
+  }): Promise<{ ok: true } | { ok: false; reason: string; pending?: boolean }> {
+    const rpc = new SorobanRpcClient();
+    const transaction = await rpc.getTransaction(input.txHash);
+    if (transaction.status === 'FAILED') return { ok: false, reason: 'TX_FAILED' };
+    if (transaction.status === 'SUCCESS') {
+      const check = verifyBatchAnchorTransaction({
+        ...input,
+        status: transaction.status,
+        envelopeXdr: transaction.envelopeXdr,
+      });
+      if (!check.ok) return check;
+    }
+    const stored = await rpc.getBatchAnchor(input.contractId, input.sellerPublicKey, input.root);
+    if (stored && stored.root.toLowerCase() === input.root.toLowerCase() && stored.leafCount === input.leafCount) {
+      return { ok: true };
+    }
+    if (transaction.status === 'NOT_FOUND') return { ok: false, reason: 'TX_NOT_FINAL', pending: true };
+    return {
+      ok: false,
+      reason: stored === null ? 'ANCHOR_STATE_MISSING' : stored.root.toLowerCase() !== input.root.toLowerCase() ? 'WRONG_ROOT' : 'WRONG_LEAF_COUNT',
+    };
+  }
+
+  registerRoute(app, defs.invoices.getAnchorProof, sellerOnly, ownedInvoice, async (req: Request, res: Response) => {
+    try {
+      const proof = await getBatchAnchorProof(req.sellerAccount!, req.params.id);
+      if (!proof) return res.status(404).json({ success: false, code: AnchorErrorCode.NOT_BATCH_ANCHORED, error: 'Invoice is not batch anchored' });
+      return res.json({ success: true, data: {
+        invoiceId: proof.invoice.id,
+        digest: proof.digest,
+        root: proof.batchAnchor.root,
+        txHash: proof.batchAnchor.txHash,
+        leafIndex: proof.batchAnchor.leafIndex,
+        leafCount: proof.batchAnchor.leafCount,
+        proof: proof.batchAnchor.proof,
+        contractId: getAnchorContractId() ?? null,
+      } });
+    } catch (error: any) {
+      logger.error('Get batch anchor proof error', { err: error });
+      return res.status(500).json({ success: false, error: error.message || 'Failed to get anchor proof' });
+    }
+  });
+
+  const batchAnchorErrorStatus = (code: AnchorErrorCode) =>
+    code === AnchorErrorCode.INVOICE_NOT_FOUND || code === AnchorErrorCode.NOT_BATCH_ANCHORED ? 404
+      : code === AnchorErrorCode.ALREADY_ANCHORED ? 409 : 400;
+
+  registerRoute(app, defs.invoices.prepareBatchAnchor, sellerOnly, async (req: Request, res: Response) => {
+    try {
+      const plan = await planBatchAnchor(req.sellerAccount!, req.body?.invoiceIds);
+      return res.json({ success: true, data: {
+        seller: plan.seller,
+        root: plan.root,
+        leafCount: plan.leafCount,
+        leaves: plan.leaves,
+        contractId: getAnchorContractId() ?? null,
+      } });
+    } catch (error: any) {
+      if (error instanceof AnchorError) return res.status(batchAnchorErrorStatus(error.code)).json({ success: false, code: error.code, error: error.message });
+      logger.error('Prepare batch anchor error', { err: error });
+      return res.status(500).json({ success: false, error: error.message || 'Failed to prepare batch' });
+    }
+  });
+
+  registerRoute(app, defs.invoices.anchorBatch, sellerOnly, async (req: Request, res: Response) => {
+    try {
+      const { invoiceIds, txHash } = req.body ?? {};
+      if (typeof txHash !== 'string' || !/^[0-9a-fA-F]{64}$/.test(txHash)) {
+        return res.status(400).json({ success: false, code: AnchorErrorCode.INVALID_TX_HASH, error: 'Invalid batch anchoring transaction hash' });
+      }
+      const contractId = getAnchorContractId();
+      if (!contractId) return res.status(409).json({ success: false, code: 'ANCHOR_CONTRACT_NOT_CONFIGURED', error: 'Receipt anchoring contract is not configured' });
+      const plan = await planBatchAnchor(req.sellerAccount!, invoiceIds, txHash);
+      let check: Awaited<ReturnType<typeof checkBatchAnchorOnChain>>;
+      try {
+        check = await checkBatchAnchorOnChain({ txHash, sellerPublicKey: req.sellerAccount!, contractId, root: plan.root, leafCount: plan.leafCount });
+      } catch (error) {
+        logger.error('Batch anchor RPC verification failed', { err: error });
+        return res.status(503).json({ success: false, code: 'ANCHOR_RPC_UNAVAILABLE', error: 'Could not verify the batch anchor with Soroban RPC' });
+      }
+      if (!check.ok) {
+        if (check.pending) {
+          res.setHeader('Retry-After', '5');
+          return res.status(202).json({ success: false, code: 'ANCHOR_TX_NOT_FINAL', error: 'Batch anchoring transaction is not final yet; retry verification shortly', retryAfterSeconds: 5 });
+        }
+        return res.status(400).json({ success: false, code: check.reason, error: `Batch anchor verification failed: ${check.reason}`, reason: check.reason });
+      }
+      const updated = await recordBatchAnchor(plan, txHash);
+      return res.json({ success: true, data: { root: plan.root, leafCount: plan.leafCount, txHash, invoices: updated.map((invoice) => toInvoiceDTO(invoice)) } });
+    } catch (error: any) {
+      if (error instanceof AnchorError) return res.status(batchAnchorErrorStatus(error.code)).json({ success: false, code: error.code, error: error.message });
+      logger.error('Anchor batch error', { err: error });
+      return res.status(500).json({ success: false, error: error.message || 'Failed to anchor batch' });
     }
   });
 
@@ -1771,6 +1893,63 @@ export function createApp(dependencies: AppDependencies = {}) {
     }
   });
 
+  registerRoute(app, defs.invoices.confirmEscrowInvoice, sellerOnly, ownedInvoice, async (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const invoice = res.locals.invoice as Invoice;
+      const { txHash } = req.body ?? {};
+      if (typeof txHash !== 'string' || !verifyTxHashSchema.safeParse(txHash).success) {
+        return res.status(400).json({ success: false, code: 'INVALID_TX_HASH', error: 'Invalid escrow create transaction hash' });
+      }
+      const escrowContractId = configuredEscrowContractId();
+      const expectedToken = configuredEscrowTokenContract(invoice.assetCode);
+      if (!escrowContractId || !expectedToken) {
+        return res.status(503).json({ success: false, code: 'ESCROW_NOT_CONFIGURED', error: 'Escrow is not configured for this asset' });
+      }
+      const inspection = await inspectEscrowCreateTransaction(txHash, {
+        invoice,
+        seller: req.sellerAccount!,
+        contractId: escrowContractId,
+        expectedToken,
+      });
+      if (!inspection.ok || !inspection.event) {
+        return res.status(400).json({ success: false, code: 'ESCROW_CREATE_MISMATCH', error: inspection.error ?? 'Escrow create event does not match this invoice' });
+      }
+      const updated = await (await getStorage()).updateInvoice(id, {
+        escrowContractId,
+        tokenContractAddress: expectedToken,
+        escrowInvoiceKey: escrowInvoiceKeyFor(invoice),
+        ...(inspection.event.releaseAfter !== undefined ? { releaseAfter: inspection.event.releaseAfter } : {}),
+        escrowCreateTxHash: txHash,
+      });
+      return res.json({ success: true, data: toInvoiceDTO(updated) });
+    } catch (error: any) {
+      return res.status(error?.status === 404 ? 404 : 500).json({ success: false, error: error?.message || 'Could not confirm escrow creation' });
+    }
+  });
+
+  registerRoute(app, defs.invoices.syncEscrowEvents, async (req: Request, res: Response) => {
+    const expected = getConfig().escrowSyncToken;
+    const given = (req.get('authorization') ?? '').replace(/^Bearer\s+/i, '').trim();
+    const a = createHash('sha256').update(expected ?? '').digest();
+    const b = createHash('sha256').update(given).digest();
+    if (!expected || !given || !timingSafeEqual(a, b)) return res.status(401).json({ success: false, error: 'Unauthorized' });
+    const contractId = getConfig().escrowContractId;
+    if (!contractId) return res.status(503).json({ success: false, error: 'ESCROW_CONTRACT_ID is not configured' });
+    const { startLedger, limit } = req.body ?? {};
+    const pageLimit = limit === undefined ? 100 : limit;
+    if (!Number.isInteger(startLedger) || startLedger < 1 || !Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > 200) {
+      return res.status(400).json({ success: false, error: 'startLedger and limit are invalid' });
+    }
+    try {
+      const service = new EscrowIndexingService(new SorobanRpcClient(), await getStorage());
+      return res.json({ success: true, data: await service.syncFromRpc({ contractId, startLedger, limit: pageLimit }) });
+    } catch (error) {
+      logger.error('Sync escrow events error', errorFields(error));
+      return res.status(500).json({ success: false, error: 'Failed to sync escrow events' });
+    }
+  });
+
   // The routes exist only on configured sponsor deployments. The signed
   // envelope opens a trustline; it does not settle an invoice.
   function sponsorshipFailure(res: Response, error: unknown, unavailable: string) {
@@ -1944,6 +2123,25 @@ registerRoute(app, defs.invoices.sep7Callback, invoiceVerifyRateLimit(), async (
           code: VerifyErrorCode.INVALID_TX_HASH,
           error: VerifyErrorMessages[VerifyErrorCode.INVALID_TX_HASH],
         });
+      }
+
+      if (invoice.settlement === 'escrow') {
+        try {
+          const inspection = await inspectEscrowTransaction(txHash, invoice);
+          if (!inspection.ok || !inspection.action) {
+            return res.status(400).json({ success: false, code: 'ESCROW_FUNDING_MISMATCH', error: inspection.error ?? 'Escrow event does not match this invoice' });
+          }
+          const updates = inspection.action === 'funded'
+            ? { status: 'ESCROWED', fundingTxHash: txHash, ...(inspection.payer ? { payerPublicKey: inspection.payer } : {}) }
+            : inspection.action === 'released'
+              ? { status: 'PAID', releaseTxHash: txHash, paymentTxHash: invoice.paymentTxHash ?? txHash, paidAt: invoice.paidAt ?? new Date(), ...(invoice.payerPublicKey || !inspection.payer ? {} : { payerPublicKey: inspection.payer }) }
+              : { status: 'REFUNDED', refundTxHash: txHash, refundedAt: invoice.refundedAt ?? new Date() };
+          const updated = await (await getStorage()).updateInvoice(invoice.id, updates);
+          if (!updated) return res.status(404).json({ success: false, code: VerifyErrorCode.INVOICE_NOT_FOUND, error: VerifyErrorMessages[VerifyErrorCode.INVOICE_NOT_FOUND] });
+          return res.json({ success: true, data: toInvoiceDTO(updated), message: inspection.action === 'funded' ? 'Escrow funding verified on Soroban' : inspection.action === 'released' ? 'Escrow release verified on Soroban' : 'Escrow refund verified on Soroban' });
+        } catch (error: any) {
+          return res.status(error?.status === 404 ? 404 : 400).json({ success: false, code: 'ESCROW_VERIFY_FAILED', error: error?.message || 'Could not verify escrow transaction' });
+        }
       }
 
       // A hash that already settled another invoice cannot settle this one, no
@@ -2213,6 +2411,15 @@ registerRoute(app, defs.invoices.sep7Callback, invoiceVerifyRateLimit(), async (
       const invoice = res.locals.invoice as Invoice;
       if (invoice.status === 'REFUNDED') {
         return res.status(400).json({ success: false, code: 'ALREADY_REFUNDED', error: 'Invoice has already been refunded' });
+      }
+      if (invoice.settlement === 'escrow') {
+        if (typeof refundTxHash !== 'string' || !verifyTxHashSchema.safeParse(refundTxHash).success) return res.status(400).json({ success: false, code: 'INVALID_TX_HASH', error: 'Invalid refund transaction hash' });
+        if (invoice.status !== 'ESCROWED') return res.status(400).json({ success: false, code: 'INVOICE_NOT_ESCROWED', error: 'Only a funded escrow invoice can be refunded' });
+        if (await invoiceService.getInvoiceByTxHash(refundTxHash)) return res.status(400).json({ success: false, code: 'TX_HASH_ALREADY_USED', error: 'Transaction hash has already been used' });
+        const inspection = await inspectEscrowTransaction(refundTxHash, invoice);
+        if (!inspection.ok || inspection.action !== 'refunded') return res.status(400).json({ success: false, code: 'REFUND_MISMATCH', error: inspection.error ?? 'Escrow refund event does not match this invoice' });
+        const updated = await invoiceService.markAsRefunded(id, refundTxHash, inspection.event?.ledger, inspection.event?.closedAt);
+        return res.json({ success: true, data: toInvoiceDTO(updated), message: 'Escrow refund verified on Soroban' });
       }
       if (invoice.status !== 'PAID' || !invoice.payerPublicKey) {
         return res.status(400).json({ success: false, code: 'INVOICE_NOT_PAID', error: 'Only a paid invoice can be refunded' });
