@@ -219,6 +219,25 @@ chain, where it can see invoice state), and stores the anchoring transaction
 hash on the invoice; the payer's proof page is unaffected. Nothing in the
 backend or frontend calls `get_anchor`.
 
+## Deployment
+
+The constructor takes the administrator: `__constructor(admin: Address)`. A
+deployment without an `admin` argument fails.
+
+- `scripts/contracts/deploy.sh` passes the constructor arguments from
+  `scripts/contracts/config.json`. The default there is
+  `"admin": "@deployer"`, which makes the deploying account the administrator;
+  put an explicit `G...`/`C...` address in the config to use another one.
+  Administration can be handed over later with `propose_admin` /
+  `accept_admin`.
+- A contract deployed from an earlier version of this crate has no
+  administrator and no `upgrade` entry point, so it **cannot be upgraded to
+  this version**. Moving to this version means deploying a new contract (new
+  contract id) and pointing `RECEIPT_ANCHOR_CONTRACT_ID` at it; anchors on
+  the old contract stay readable there but are not copied. The
+  `upgrade`/`migrate` path below applies only to contracts that already have
+  an administrator.
+
 ## Administration, pause and seller policy
 
 Deployment order matters: deploy the policy contract first, then the anchor

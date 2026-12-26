@@ -13,6 +13,7 @@ import {
 import { AnchorErrorCode } from '../src/utils/canonical-proof';
 import { buildMerkleTree, verifyMerkleProof } from '../src/utils/merkle-anchor';
 import { verifyBatchAnchorTransaction } from '../src/utils/anchor-transaction';
+import { NETWORK_PASSPHRASE } from '../src/config/stellar';
 
 const vectors = JSON.parse(
   readFileSync(join(__dirname, '..', '..', 'testdata', 'merkle-vectors.json'), 'utf8'),
@@ -162,20 +163,8 @@ describe('batch anchor service', () => {
 
 describe('verifyBatchAnchorTransaction', () => {
   const contractId = StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 7));
+  const otherContractId = StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 9));
   const root = 'ab'.repeat(32);
-
-  function operation(callArgs: StellarSdk.xdr.ScVal[]) {
-    return {
-      type: 'invoke_host_function',
-      function: {
-        invoke_contract: {
-          contract_id: contractId,
-          function_name: 'anchor_batch',
-          args: callArgs.map((value) => value.toXDR('base64')),
-        },
-      },
-    };
-  }
 
   function args(selectedRoot = root, leafCount = 3, owner = seller) {
     return [
@@ -185,57 +174,54 @@ describe('verifyBatchAnchorTransaction', () => {
     ];
   }
 
-  it('accepts only the exact anchor_batch(seller, root, leaf_count) call', () => {
-    const transaction = { successful: true, source_account: seller };
-    expect(
-      verifyBatchAnchorTransaction({
-        transaction,
-        operations: [operation(args())],
-        sellerPublicKey: seller,
-        contractId,
-        root,
-        leafCount: 3,
-      }),
-    ).toEqual({ ok: true });
+  function envelope(
+    source: string,
+    callArgs: StellarSdk.xdr.ScVal[],
+    fn = 'anchor_batch',
+    contract = contractId,
+  ) {
+    return new StellarSdk.TransactionBuilder(new StellarSdk.Account(source, '1'), {
+      fee: StellarSdk.BASE_FEE,
+      networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(new StellarSdk.Contract(contract).call(fn, ...callArgs))
+      .setTimeout(30)
+      .build()
+      .toXDR();
+  }
 
-    for (const bad of [
-      args('cd'.repeat(32)),
-      args(root, 4),
-      args(root, 3, otherSeller),
-    ]) {
-      expect(
-        verifyBatchAnchorTransaction({
-          transaction,
-          operations: [operation(bad)],
-          sellerPublicKey: seller,
-          contractId,
-          root,
-          leafCount: 3,
-        }),
-      ).toEqual({ ok: false, reason: 'NO_ANCHOR_OPERATION' });
-    }
+  const check = (envelopeXdr: string | undefined, status: 'SUCCESS' | 'FAILED' | 'NOT_FOUND' = 'SUCCESS') =>
+    verifyBatchAnchorTransaction({
+      status,
+      envelopeXdr,
+      sellerPublicKey: seller,
+      contractId,
+      root,
+      leafCount: 3,
+    });
+
+  it('accepts only the exact anchor_batch(seller, root, leaf_count) call in the signed envelope', () => {
+    expect(check(envelope(seller, args()))).toEqual({ ok: true });
+
+    expect(check(envelope(seller, args('cd'.repeat(32))))).toEqual({ ok: false, reason: 'WRONG_ROOT' });
+    expect(check(envelope(seller, args(root, 4)))).toEqual({ ok: false, reason: 'WRONG_LEAF_COUNT' });
+    expect(check(envelope(seller, args(root, 3, otherSeller)))).toEqual({
+      ok: false,
+      reason: 'WRONG_SELLER',
+    });
+    expect(check(envelope(seller, args(), 'anchor'))).toEqual({ ok: false, reason: 'WRONG_FUNCTION' });
+    expect(check(envelope(seller, args(), 'anchor_batch', otherContractId))).toEqual({
+      ok: false,
+      reason: 'WRONG_CONTRACT',
+    });
   });
 
-  it('rejects failed transactions and the wrong source account', () => {
-    expect(
-      verifyBatchAnchorTransaction({
-        transaction: { successful: false, source_account: seller },
-        operations: [operation(args())],
-        sellerPublicKey: seller,
-        contractId,
-        root,
-        leafCount: 3,
-      }),
-    ).toEqual({ ok: false, reason: 'TRANSACTION_FAILED' });
-    expect(
-      verifyBatchAnchorTransaction({
-        transaction: { successful: true, source_account: otherSeller },
-        operations: [operation(args())],
-        sellerPublicKey: seller,
-        contractId,
-        root,
-        leafCount: 3,
-      }),
-    ).toEqual({ ok: false, reason: 'WRONG_SOURCE' });
+  it('rejects a failed or unknown transaction, a missing envelope and a call the seller did not authorise', () => {
+    expect(check(envelope(seller, args()), 'FAILED')).toEqual({ ok: false, reason: 'TX_FAILED' });
+    expect(check(envelope(seller, args()), 'NOT_FOUND')).toEqual({ ok: false, reason: 'TX_NOT_FINAL' });
+    expect(check(undefined)).toEqual({ ok: false, reason: 'INVALID_ENVELOPE' });
+    expect(check('not-an-envelope')).toEqual({ ok: false, reason: 'INVALID_ENVELOPE' });
+    // Right arguments, but sent by another account with no seller authorization entry.
+    expect(check(envelope(otherSeller, args()))).toEqual({ ok: false, reason: 'NOT_AUTHORISED' });
   });
 });
