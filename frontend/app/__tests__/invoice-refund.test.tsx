@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import InvoiceDetailPage from '../invoice/[id]/page';
 import { invoiceApi } from '@/lib/api';
 import { sendPayment, sendRefundClaimableBalance } from '@/lib/stellar';
+import { resetWalletStoreForTests } from '@/lib/store';
+import { renderWithTestCache } from './test-query-provider';
 
 const SELLER = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
 const PAYER = 'GCQTGZQQ5G4PTM2GL7CDIFKUBIPEC52BROAQIAPW53XBRJVN6ZJVTG6V';
@@ -26,10 +28,13 @@ vi.mock('@/lib/api', () => ({
     getById: vi.fn(),
     getPaymentInfo: vi.fn(),
     refund: vi.fn(),
+    getUnmatchedPayments: vi.fn().mockResolvedValue({ success: true, data: { items: [], total: 0, openCount: 0, limit: 50, offset: 0 } }),
   },
 }));
 
 vi.mock('@/lib/seller-session', () => ({
+  clearSellerSession: vi.fn(),
+  readSellerSession: () => null,
   useSellerSession: (account: string | null | undefined) => ({
     session: account ? { account, token: 'test-token', expiresAt: 0 } : null,
     signedIn: Boolean(account),
@@ -39,7 +44,19 @@ vi.mock('@/lib/seller-session', () => ({
   }),
 }));
 
+// The wallet store watcher probes through these helpers; the stand-in
+// WalletConnect below drives the hoisted address.
+const wallet = vi.hoisted(() => ({ address: null as string | null }));
 vi.mock('@/lib/stellar', () => ({
+  checkWalletConnection: vi.fn().mockResolvedValue(true),
+  isWalletAllowed: vi.fn().mockResolvedValue(true),
+  getUserPublicKey: vi.fn(async () => wallet.address),
+  getWalletNetwork: vi.fn().mockResolvedValue('TESTNET'),
+  getConfiguredNetwork: () => 'TESTNET',
+  getNetworkMismatch: (network: string, configured: string) =>
+    network !== 'UNKNOWN' && network !== configured,
+  getAccountBalance: vi.fn().mockResolvedValue([{ assetCode: 'XLM', balance: '10.0000000' }]),
+  requestWalletAccess: vi.fn().mockResolvedValue(true),
   sendPayment: vi.fn(),
   sendRefundClaimableBalance: vi.fn(),
 }));
@@ -50,11 +67,31 @@ vi.mock('@/lib/export', () => ({
 }));
 vi.mock('@/lib/anchor', () => ({ submitAnchorTransaction: vi.fn() }));
 vi.mock('@/components/SellerSignIn', () => ({ default: () => null }));
-vi.mock('@/components/WalletConnect', () => ({
-  default: ({ onConnect }: { onConnect?: (_address: string) => void }) => (
-    <button type="button" onClick={() => onConnect?.(SELLER)}>connect-wallet</button>
-  ),
-}));
+// WalletConnect adopts the wallet into the single wallet store; the page
+// reads the address from there, so the stand-in does the same.
+vi.mock('@/components/WalletConnect', async () => {
+  const { useWalletStore } = await import('@/lib/store');
+  const connect = (address: string) => {
+    wallet.address = address;
+    useWalletStore.setState({
+      status: 'connected',
+      address,
+      publicKey: address,
+      connected: true,
+      intentToStayConnected: true,
+    });
+  };
+  return {
+    default: () => (
+      <button
+        type="button"
+        onClick={() => connect('GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5')}
+      >
+        connect-wallet
+      </button>
+    ),
+  };
+});
 vi.mock('@/components/UserProfile', () => ({ default: () => null }));
 vi.mock('@/components/PaymentReceipt', () => ({ default: () => null }));
 vi.mock('@/components/PaymentQrCodes', () => ({ default: () => null }));
@@ -82,6 +119,8 @@ const invoice = {
 describe('invoice refund flow', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    wallet.address = null;
+    resetWalletStoreForTests();
     vi.mocked(invoiceApi.getById).mockResolvedValue({ data: invoice } as never);
     vi.mocked(invoiceApi.getPaymentInfo).mockResolvedValue({ data: {} } as never);
     vi.mocked(sendPayment).mockResolvedValue(REFUND_HASH);
@@ -92,7 +131,7 @@ describe('invoice refund flow', () => {
   });
 
   it('builds, signs, submits, and verifies a partial refund for the selected payment', async () => {
-    render(<InvoiceDetailPage />);
+    renderWithTestCache(<InvoiceDetailPage />);
     fireEvent.click(await screen.findByRole('button', { name: 'connect-wallet' }));
 
     fireEvent.change(await screen.findByRole('spinbutton', { name: 'Refund amount' }), {
@@ -123,7 +162,7 @@ describe('invoice refund flow', () => {
         code: 'DESTINATION_CANNOT_RECEIVE',
       }),
     );
-    render(<InvoiceDetailPage />);
+    renderWithTestCache(<InvoiceDetailPage />);
     fireEvent.click(await screen.findByRole('button', { name: 'connect-wallet' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Build, sign, and verify refund' }));
 

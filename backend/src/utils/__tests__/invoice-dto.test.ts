@@ -230,6 +230,7 @@ describe('toInvoiceDTO', () => {
       'amount',
       'assetCode',
       'assetIssuer',
+      'batchAnchor',
       'createdAt',
       'customerName',
       'description',
