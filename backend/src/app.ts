@@ -674,6 +674,10 @@ export function createApp(dependencies: AppDependencies = {}) {
           ...payment,
           paidAt: new Date(payment.paidAt),
         })) ?? [],
+        refunds: row.refunds?.map((refund) => ({
+          ...refund,
+          refundedAt: new Date(refund.refundedAt),
+        })) ?? [],
         receivedAmount: row.receivedAmount ?? '0',
       });
     }
