@@ -10,7 +10,7 @@ import { CreateInvoiceInput } from '../utils/validation';
 import { assertCanExtendExpiry, isInvoiceExpired } from '../utils/invoice-expiry';
 import { getStorage } from '../storage/storage-factory';
 import type { InvoiceStore } from '../storage/storage-factory';
-import type { UnmatchedPayment } from '../storage/memory-storage';
+import type { InvoiceRefund, UnmatchedPayment } from '../storage/memory-storage';
 import type { StatusEvent, StatusEventStatus } from '../storage/memory-storage';
 import memoryStorage from '../storage/memory-storage';
 import { DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT } from '../utils/parse-pagination';
@@ -717,22 +717,18 @@ export class InvoiceService {
     return invoice;
   }
 
-  /** Record a refund of a previously paid invoice. */
-  async recordRefund(invoiceId: string, txHash?: string): Promise<any> {
+  /** Record one verified refund against a payment. */
+  async recordRefund(invoiceId: string, refund: InvoiceRefund): Promise<any> {
     const storage = await this.storageProvider();
-    const invoice = await storage.getInvoiceById(invoiceId);
-    if (!invoice || invoice.status !== 'PAID') {
-      throw new Error('Invoice not found or not paid');
+    const updated = await storage.recordRefund(invoiceId, refund);
+    if (!updated) {
+      throw Object.assign(new Error('Refund could not be recorded'), { code: 'REFUND_CONFLICT', status: 409 });
     }
-
-    const history = await this.historyStore();
-    await history.appendStatusEvent(invoiceId, 'REFUNDED', txHash);
-    void enqueueWebhookEvent('invoice.refunded', {
-      ...invoice,
-      status: 'REFUNDED',
-      refundTxHash: txHash ?? invoice.refundTxHash,
-    });
-    return invoice;
+    invalidateProofPdf(invoiceId);
+    if (updated.status === 'REFUNDED' && updated.refundTxHash === refund.txHash) {
+      await enqueueWebhookEvent('invoice.refunded', updated);
+    }
+    return updated;
   }
 
   /**
