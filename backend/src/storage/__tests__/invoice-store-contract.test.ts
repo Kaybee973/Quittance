@@ -84,10 +84,10 @@ function describeInvoiceStore(name: string, factory: Factory, concurrent = false
       const partial = await store.recordRefund(invoice.id, first);
       expect(partial).toMatchObject({ status: 'PARTIALLY_REFUNDED', refundTxHash: 'refund-1', refundLedger: 130 });
       expect(Number(partial!.refundedAmount)).toBeCloseTo(0.2345678, 7);
-      expect(partial!.refunds).toHaveLength(1);
+      expect(partial!.refunds ?? []).toHaveLength(1);
 
       // The same hash again changes nothing; the same hash with other values is refused.
-      expect((await store.recordRefund(invoice.id, first))!.refunds).toHaveLength(1);
+      expect((await store.recordRefund(invoice.id, first))!.refunds ?? []).toHaveLength(1);
       expect(await store.recordRefund(invoice.id, { ...first, amount: '0.1' })).toBeUndefined();
       // More than what is left of the payment, an unknown payment, and a payment hash are refused.
       expect(await store.recordRefund(invoice.id, { ...first, txHash: 'refund-2', amount: '1.1' })).toBeUndefined();
@@ -97,7 +97,7 @@ function describeInvoiceStore(name: string, factory: Factory, concurrent = false
       const full = await store.recordRefund(invoice.id, { ...first, txHash: 'refund-3', amount: '1', ledger: 131 });
       expect(full).toMatchObject({ status: 'REFUNDED', refundTxHash: 'refund-3', refundLedger: 131 });
       expect(Number(full!.refundedAmount)).toBeCloseTo(1.2345678, 7);
-      expect(full!.refunds.map((refund) => refund.txHash)).toEqual(['refund-1', 'refund-3']);
+      expect(full!.refunds!.map((refund: { txHash: string }) => refund.txHash)).toEqual(['refund-1', 'refund-3']);
       expect(await store.recordRefund(invoice.id, { ...first, txHash: 'refund-4', amount: '0.0000001' })).toBeUndefined();
     });
 
