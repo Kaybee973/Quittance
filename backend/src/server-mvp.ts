@@ -931,7 +931,15 @@ registerRoute(app, defs.unmatchedPayments.applyUnmatchedPayment, sellerOnly, asy
   if (invoice.status !== 'EXPIRED' && invoice.status !== 'PENDING') return res.status(409).json({ success: false, code: 'INVOICE_NOT_APPLICABLE', error: 'Invoice is no longer available for this payment' });
   const applied = await invoiceService.applyUnmatchedPayment(entry.id, seller);
   if (!applied) return res.status(409).json({ success: false, code: 'PAYMENT_APPLY_RACE', error: 'Payment or invoice changed before apply completed' });
-  res.json({ success: true, data: { unmatchedPayment: applied.unmatchedPayment, invoice: mapInvoiceDTO(applied.invoice) } });
+  const unmatchedPayment = applied.unmatchedPayment;
+  res.json({ success: true, data: {
+    unmatchedPayment: {
+      ...unmatchedPayment,
+      createdAt: new Date(unmatchedPayment.createdAt).toISOString(),
+      ...(unmatchedPayment.resolvedAt ? { resolvedAt: new Date(unmatchedPayment.resolvedAt).toISOString() } : {}),
+    },
+    invoice: mapInvoiceDTO(applied.invoice),
+  } });
   } catch (error) {
     logger.error('Apply unmatched payment failed', { err: error });
     return res.status(500).json({ success: false, code: 'UNMATCHED_PAYMENT_APPLY_FAILED', error: 'Could not apply unmatched payment' });
