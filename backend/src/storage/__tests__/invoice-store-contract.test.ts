@@ -96,6 +96,7 @@ function describeInvoiceStore(name: string, factory: Factory, concurrent = false
         lineItems: [{ label: 'Service', quantity: 1, unitPrice: input.amount }],
         paymentTxHash: 'imported-payment', refundTxHash: 'imported-refund',
         refundedAt: paidAt, refundLedger: 123,
+        refunds: [], refundedAmount: '0',
       };
       await store.importInvoices([invoice]);
       await store.importInvoices([invoice]);
